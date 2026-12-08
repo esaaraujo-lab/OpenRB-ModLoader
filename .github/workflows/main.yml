@@ -1,0 +1,174 @@
+# Release do OpenRB Modloader (VST3 / AU / Standalone)
+#
+# Disparo: criar uma tag v* e dar push (ex.: git tag v0.1.0 && git push origin v0.1.0),
+# ou Actions > release > Run workflow (workflow_dispatch, builda sem publicar).
+#
+# O que faz:
+#   - macOS (macos-15): build universal arm64+x86_64 com ./scripts/build.sh
+#     (cargo test + cmake, JUCE 8.0.16 via FetchContent). Saem
+#     output/VST3/OpenRB Modloader.vst3, output/AU/OpenRB Modloader.component
+#     e output/Standalone/OpenRB Modloader.app.
+#   - Windows (windows-latest, x64): mesmo build via Git Bash, saem
+#     output/VST3/OpenRB Modloader.vst3 e output/Standalone/OpenRB Modloader.exe
+#     (AU não existe no Windows; o CMakeLists já só gera VST3/Standalone lá).
+#   - Empacota cada SO num zip e cria um GitHub Release (não draft) com os zips.
+#
+# Assinatura / notarização (IMPORTANTE — leia antes de partilhar o zip):
+#   - Sem certificado, o workflow empacota os bundles ad-hoc (como ./scripts/build.sh
+#     já faz localmente). O README do repo diz que isso funciona neste Mac, mas um zip
+#     partilhado falha no Gatekeeper noutras máquinas.
+#   - ./scripts/package-macos.sh --skip-notarize NÃO resolve isso sozinho: o script
+#     chama resolve_identity() e sai com erro se não houver um certificado
+#     "Developer ID Application" no keychain do runner. Por isso este workflow só
+#     chama package-macos.sh quando houver um certificado (ver passo "Package macOS");
+#     sem ele, faz zip directo de output/ e o nome do ficheiro diz "unsigned".
+#   - Para distribuir sem aviso do Gatekeeper é preciso, no repo (Settings > Secrets):
+#     um certificado Developer ID Application (ficheiro .p12 em base64) + password,
+#     e credenciais de notarização (APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD,
+#     ou APPLE_API_KEY / APPLE_API_KEY_ID / APPLE_API_ISSUER, como documentado no
+#     cabeçalho de scripts/package-macos.sh). A importação do .p12 para o keychain
+#     do runner NÃO está implementada neste workflow — é o passo que falta para
+#     notarizar em CI. Sem esses secrets, o release sai unsigned, por desenho.
+#   - Não há nenhum outro secret necessário. O release usa apenas GITHUB_TOKEN
+#     (permissão contents: write no job release).
+#
+# Baseado no .github/workflows/release.yml do Reborn-338 (mesmo autor, fork do
+# OpenRB-338): matriz por target, upload-artifact por job, job release separado
+# que junta os artefactos e cria o release com `gh release create`. Simplificado
+# aqui: só macOS universal + Windows x64 (o Modloader não tem target Linux nem
+# ARM64 Windows no CMakeLists), sem .dmg/.pkg/NSIS/AppImage, sem draft.
+name: release
+
+"on":
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: build macOS (universal)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust 1.99.1
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.99.1
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo --version
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: modloader-macos-universal
+      - name: Build (cargo test + cmake, universal arm64+x86_64)
+        run: ./scripts/build.sh
+      - name: Check outputs
+        run: |
+          ls -R output
+          test -d "output/VST3/OpenRB Modloader.vst3"
+          test -d "output/AU/OpenRB Modloader.component"
+          test -d "output/Standalone/OpenRB Modloader.app"
+      - name: Package macOS (Developer ID + notarize, only if a cert is present)
+        # package-macos.sh exits if no Developer ID Application identity is in the
+        # keychain, even with --skip-notarize, so only call it when one exists.
+        # Without a cert the next step zips the ad-hoc output/ instead (unsigned).
+        run: |
+          if security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID Application"; then
+            ./scripts/package-macos.sh --skip-build
+          else
+            echo "No Developer ID Application identity; skipping package-macos.sh (unsigned zip below)."
+          fi
+      - name: Zip macOS deliverable
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ls output/OpenRB-Modloader-macOS-v*.zip >/dev/null 2>&1; then
+            echo "Using signed/notarized zip from package-macos.sh"
+          else
+            cd output
+            zip -r "../OpenRB-Modloader-macOS-v${version}-unsigned.zip" "VST3" "AU" "Standalone"
+            cd ..
+          fi
+          ls -lh OpenRB-Modloader-macOS-v*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: OpenRB-Modloader-macOS-v*.zip
+          if-no-files-found: error
+
+  build-windows:
+    name: build Windows (x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust 1.99.1
+        shell: bash
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+          rustup default 1.99.1
+          cargo --version
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: modloader-windows-x64
+      - name: Build (cargo test + cmake)
+        run: ./scripts/build.sh
+      - name: Check outputs
+        run: |
+          ls -R output
+          test -d "output/VST3/OpenRB Modloader.vst3"
+          # Standalone on Windows is an .exe inside output/Standalone; JUCE names it
+          # "OpenRB Modloader.exe". Fail loudly if the layout ever changes.
+          ls "output/Standalone"
+      - name: Zip Windows deliverable
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cd output
+          7z a "../OpenRB-Modloader-Windows-v${version}.zip" "VST3" "Standalone"
+          cd ..
+          ls -lh OpenRB-Modloader-Windows-v*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: OpenRB-Modloader-Windows-v*.zip
+          if-no-files-found: error
+
+  release:
+    name: create GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-in
+          merge-multiple: true
+      - name: List assets and write SHA256SUMS.txt
+        run: |
+          ls -lh release-in
+          cd release-in && sha256sum OpenRB-Modloader-*.zip > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --title "OpenRB Modloader ${TAG}" \
+            --notes "OpenRB Modloader ${TAG}
+          - macOS (universal arm64+x86_64): VST3 + AU + Standalone. Zip unsigned salvo indicação em contrário no nome do ficheiro (sem Developer ID / notarização, o Gatekeeper pode bloquear noutras máquinas — ver README).
+          - Windows (x64): VST3 + Standalone.
+          - Só TR-808 e TR-909; os 303 ainda não soam neste Modloader." \
+            release-in/*
